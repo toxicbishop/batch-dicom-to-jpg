@@ -31,7 +31,7 @@ A fast, CPU-optimized batch converter designed to process thousands of medical D
 
 1. Clone or navigate to the repository directory:
    ```bash
-   cd D:\Code\DCM-toJPG
+   cd batch-dicom-to-jpg
    ```
 
 2. Create and activate a virtual environment:
@@ -99,15 +99,28 @@ python convert-dcm-to-jpg.py input.dcm output.jpg
 
 ---
 
+## Testing
+
+Install development dependencies and run the test suite:
+
+```powershell
+pip install -r requirements-dev.txt
+pytest -v
+```
+
+---
+
 ## Directory Structure
 
 ```text
 batch-dicom-to-jpg/
+|-- .github/                   # GitHub Actions workflows and Dependabot config
 |-- .venv/                     # Python virtual environment (ignored by git)
-|-- .vscode/                   # Editor configuration
-|   `-- settings.json
+|-- tests/                     # Automated pytest test suite
+|   `-- test_converter.py
 |-- convert-dcm-to-jpg.py      # Primary converter script
-|-- requirements.txt           # Project dependencies
+|-- requirements.txt           # Runtime dependencies
+|-- requirements-dev.txt       # Development and test dependencies
 |-- .gitignore                 # Excluded directories and file patterns
 |-- LICENSE                    # MIT license file
 `-- README.md                  # Project documentation

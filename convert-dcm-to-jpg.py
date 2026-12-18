@@ -19,7 +19,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 
 import numpy as np
 import pydicom
-from pydicom.pixel_data_handlers.util import apply_modality_lut, apply_voi_lut
+from pydicom.pixels import apply_modality_lut, apply_voi_lut, convert_color_space
 from PIL import Image
 
 
@@ -36,7 +36,7 @@ def get_windowed_image(ds: pydicom.Dataset, pixel_array: np.ndarray) -> np.ndarr
     """
     try:
         pixel_array = apply_modality_lut(pixel_array, ds)
-    except Exception as e:
+    except Exception:
         # Fallback to manual rescale if available
         slope = float(getattr(ds, "RescaleSlope", 1.0))
         intercept = float(getattr(ds, "RescaleIntercept", 0.0))
@@ -45,14 +45,14 @@ def get_windowed_image(ds: pydicom.Dataset, pixel_array: np.ndarray) -> np.ndarr
 
     try:
         pixel_array = apply_voi_lut(pixel_array, ds)
-    except Exception as e:
+    except Exception:
         # Fallback to manual windowing if available
         wc = getattr(ds, "WindowCenter", None)
         ww = getattr(ds, "WindowWidth", None)
         if wc is not None and ww is not None:
-            if hasattr(wc, "__iter__"):
+            if hasattr(wc, "__iter__") and not isinstance(wc, (str, bytes)):
                 wc = wc[0]
-            if hasattr(ww, "__iter__"):
+            if hasattr(ww, "__iter__") and not isinstance(ww, (str, bytes)):
                 ww = ww[0]
             wc, ww = float(wc), float(ww)
             img_min = wc - ww / 2.0
@@ -75,6 +75,23 @@ def get_windowed_image(ds: pydicom.Dataset, pixel_array: np.ndarray) -> np.ndarr
     return np.clip(pixel_array, 0, 255).astype(np.uint8)
 
 
+def _save_color_frame(frame: np.ndarray, photometric: str, out_path: Path, quality: int) -> None:
+    """Convert a single 3D color frame to RGB and save as JPEG."""
+    if photometric.startswith("YBR"):
+        frame = convert_color_space(frame, photometric, "RGB")
+    img = Image.fromarray(frame)
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    img.save(out_path, format="JPEG", quality=quality)
+
+
+def _save_grayscale_frame(ds: pydicom.Dataset, frame: np.ndarray, out_path: Path, quality: int) -> None:
+    """Apply LUT windowing to a single 2D grayscale frame and save as JPEG."""
+    windowed = get_windowed_image(ds, frame)
+    img = Image.fromarray(windowed).convert("L")
+    img.save(out_path, format="JPEG", quality=quality)
+
+
 def dcm2jpg(dcm_path: str, jpg_path: str, quality: int = 95) -> None:
     """Converts a single DICOM file to JPEG."""
     ds = pydicom.dcmread(dcm_path, force=True)
@@ -83,30 +100,30 @@ def dcm2jpg(dcm_path: str, jpg_path: str, quality: int = 95) -> None:
         raise ValueError(f"DICOM file '{dcm_path}' does not contain pixel data.")
 
     pixel_array = ds.pixel_array
+    out_path = Path(jpg_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
 
     if is_color(ds):
         photometric = getattr(ds, "PhotometricInterpretation", "")
-        if photometric.startswith("YBR"):
-            from pydicom.pixel_data_handlers.util import convert_color_space
-            pixel_array = convert_color_space(pixel_array, photometric, "RGB")
-        img = Image.fromarray(pixel_array)
-        if img.mode != "RGB":
-            img = img.convert("RGB")
+        multiframe_ndim = 4
+
+        def save_frame(frame: np.ndarray, target: Path) -> None:
+            _save_color_frame(frame, photometric, target, quality)
     else:
-        # Multi-frame grayscale
-        if pixel_array.ndim == 3 and pixel_array.shape[0] > 1:
-            base_path = Path(jpg_path)
+        multiframe_ndim = 3
+
+        def save_frame(frame: np.ndarray, target: Path) -> None:
+            _save_grayscale_frame(ds, frame, target, quality)
+
+    if pixel_array.ndim == multiframe_ndim:
+        if pixel_array.shape[0] > 1:
             for idx, frame in enumerate(pixel_array):
-                frame_8bit = get_windowed_image(ds, frame)
-                frame_img = Image.fromarray(frame_8bit).convert("L")
-                frame_out = base_path.parent / f"{base_path.stem}-frame-{idx:04d}.jpg"
-                frame_img.save(frame_out, format="JPEG", quality=quality)
+                frame_out = out_path.parent / f"{out_path.stem}-frame-{idx:04d}.jpg"
+                save_frame(frame, frame_out)
             return
+        pixel_array = pixel_array[0]
 
-        windowed = get_windowed_image(ds, pixel_array)
-        img = Image.fromarray(windowed).convert("L")
-
-    img.save(jpg_path, format="JPEG", quality=quality)
+    save_frame(pixel_array, out_path)
 
 
 def process_single_task(args_tuple):
@@ -132,8 +149,9 @@ def process_single_task(args_tuple):
     # Replace '_' with '-' in the filename stem
     base_stem = dcm_path.stem.replace("_", "-")
     out_jpg = target_dir / f"{base_stem}.jpg"
+    first_frame_jpg = target_dir / f"{base_stem}-frame-0000.jpg"
 
-    if not overwrite and out_jpg.exists():
+    if not overwrite and (out_jpg.exists() or first_frame_jpg.exists()):
         return {"status": "skipped", "path": str(dcm_path), "msg": "Already exists"}
 
     try:
@@ -219,11 +237,12 @@ def run_batch(input_dir: Path, output_dir: Path, workers: int, quality: int, fla
                 last_print = now
 
     total_time = time.time() - start_time
+    throughput = total_files / total_time if total_time > 0 else 0.0
     print("\n" + "=" * 60)
     print(" CONVERSION SUMMARY")
     print("=" * 60)
     print(f" Elapsed Time         : {total_time:.2f} seconds")
-    print(f" Throughput           : {total_files / total_time:.1f} files/sec")
+    print(f" Throughput           : {throughput:.1f} files/sec")
     print(f" Successfully Created : {success_count}")
     print(f" Skipped              : {skipped_count}")
     print(f" Errors               : {error_count}")
